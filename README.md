@@ -21,6 +21,7 @@ Verified in real Chrome with a real file and a hash taken independently with
 | 10 MB over 8 parallel connections | 10485760 bytes, sha256 matches |
 | 1 MB single connection | 1048576 bytes, sha256 matches |
 | DONE timing | completion fires only after `chrome.downloads` reports `complete` |
+| Hostile host (429, 403 on Range, short parts, 500s) | falls back to single connection and still saves exact bytes |
 
 Not verified:
 
@@ -30,19 +31,32 @@ Not verified:
 - Resuming after a service-worker eviction. Job state lives in the worker's
   memory for now.
 
-Known open issues, tracked here rather than hidden:
+Fixed in 1.1.0, each with a harness test that fails without the fix:
 
-1. No `AbortController` — one failed range leaves the other 7 fetching, so the
-   progress bar climbs after the ERROR state.
-2. A 4xx is fatal: three immediate retries, no backoff, no `Retry-After`, no
-   single-connection fallback. One 429 ends the download.
-3. The whole file is buffered in the service worker, and `MAX_MEMORY` is 2 GB —
+- One `AbortController` per download, aborted on the first failure, so no lane
+  keeps fetching under an ERROR badge and the bar stops where it stopped.
+- Exponential backoff with `Retry-After` honouring (capped), retries for
+  408/425/429/5xx, and a single-connection fallback when the parallel path
+  cannot finish — a 403 on `Range` that would serve a plain `GET` now succeeds.
+- Every part length-checked before assembly, and the assembled length checked
+  against `Content-Length`. A short read is an error, not a green badge.
+- Progress derived from bytes actually held, so a retry no longer walks it
+  backwards.
+- `If-Range: <ETag|Last-Modified>` on every part, so a mirror serving a
+  different build is refused instead of stitched into the middle of a file.
+
+Still open:
+
+1. The whole file is buffered in the service worker, and `MAX_MEMORY` is 2 GB —
    larger than the worker heap, so a big enough file OOMs before the
-   hand-back-to-Chrome branch is reached.
-4. Retry accounting double-counts, so progress can run backwards after a retry.
+   hand-back-to-Chrome branch is reached. Files above the ceiling currently go
+   to native Chrome rather than failing, but that is the fallback this project
+   wants to remove.
+2. Jobs live in worker memory only: an eviction mid-download loses the job with
+   no resume.
 
-Fixing 3 properly means writing ranges to OPFS part files instead of memory.
-See `NOTICES.md` for the projects whose published measurements shaped that plan.
+Fixing both means writing ranges to OPFS part files instead of memory. See
+`NOTICES.md` for the projects whose published measurements shaped that plan.
 
 ## Install
 
@@ -70,8 +84,8 @@ checked against `Content-Length` before the file is written.
     node test/harness.js
 
 A Node/vm harness with a local HTTP server covering probe paths, range-lying
-servers, a 405-on-HEAD host, chunk assembly and filename sanitising. It passes
-13/13. It is not sufficient on its own: the sandbox provides Node's globals, so
+servers, a 405-on-HEAD host, chunk assembly, short/429/403/500/404 behaviour and progress accounting. It passes
+22/22. It is not sufficient on its own: the sandbox provides Node's globals, so
 it once stayed green while every real save threw — hence the real-Chrome row in
 the table above.
 

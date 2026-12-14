@@ -58,6 +58,12 @@ async function startTurboDownload(url, filename, preProbe) {
   activeDownloads.set(downloadId, downloadInfo);
   broadcastUpdate(downloadId);
 
+  // One controller per download. Nothing is left fetching once this download
+  // has failed — otherwise the surviving lanes keep the worker alive and the
+  // progress bar keeps climbing past an ERROR the user is already looking at.
+  let controller = new AbortController();
+  downloadInfo.controller = controller;
+
   try {
     // Step 1: Probe the URL for size & range support (or reuse intercept probe)
     const probe = preProbe || await probeUrl(url);
@@ -88,19 +94,32 @@ async function startTurboDownload(url, filename, preProbe) {
     if (probe.supportsRange && probe.contentLength > MIN_CHUNK_SIZE) {
       // Multi-threaded chunked download
       try {
-        fileBuffer = await chunkedDownload(downloadId, url, probe.contentLength);
+        fileBuffer = await chunkedDownload(downloadId, url, probe, controller.signal);
       } catch (err) {
-        if (!(err instanceof RangeIgnoreError)) throw err;
-        // Server ignored Range headers → single connection fallback
+        // A server that lied about ranges, or a host that keeps choking on
+        // range requests, still deserves one honest connection.
+        if (!(err instanceof RangeIgnoreError) && !(err instanceof FallbackError)) throw err;
+        // The failed path aborted this controller; the fresh one keeps the
+        // fallback from being born already-aborted.
+        controller = new AbortController();
+        downloadInfo.controller = controller;
         downloadInfo.chunks = [];
         downloadInfo.downloadedBytes = 0;
         downloadInfo.status = 'downloading';
         broadcastUpdate(downloadId);
-        fileBuffer = await singleDownload(downloadId, url);
+        fileBuffer = await singleDownload(downloadId, url, controller.signal);
       }
     } else {
       // Single connection download (server doesn't support ranges)
-      fileBuffer = await singleDownload(downloadId, url);
+      fileBuffer = await singleDownload(downloadId, url, controller.signal);
+    }
+
+    // A short read is the failure that looks like success: the file saves, the
+    // badge goes green, and the user finds out when they open it.
+    if (fileBuffer.byteLength !== probe.contentLength) {
+      throw new Error(
+        `Short download: got ${fileBuffer.byteLength} of ${probe.contentLength} bytes`
+      );
     }
 
     downloadInfo.status = 'saving';
@@ -123,6 +142,9 @@ async function startTurboDownload(url, filename, preProbe) {
     });
 
   } catch (err) {
+    // Stop anything still reading. Without this the remaining lanes keep the
+    // worker alive and the bar keeps climbing under an ERROR badge.
+    if (!controller.signal.aborted) controller.abort();
     downloadInfo.status = 'error';
     downloadInfo.error = err.message;
     broadcastUpdate(downloadId);
@@ -223,16 +245,62 @@ async function saveViaOffscreen(downloadInfo, fileBuffer, mimeType) {
   await waitForWrite(chromeDownloadId);
 }
 
-// ─── PROBE URL ────────────────────────────────────────────────────────────
+// ─── ERRORS ───────────────────────────────────────────────────────────────
+// The server answered a Range request with the whole body.
+class RangeIgnoreError extends Error {}
+// Parallel lanes keep failing: drop to one connection rather than keep burning.
+class FallbackError extends Error {}
+// A status that retrying cannot fix (403/404/410). One plain GET may still work.
+class FatalHttpError extends Error {}
+
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const MAX_CHUNK_RETRIES = 4;
+
+// Retry-After wins when it is present — the server knows better than a curve.
+// Capped, because a hostile 3600 is not worth holding a download open for.
+function retryDelay(attempt, res) {
+  const raw = res && res.headers.get('retry-after');
+  if (raw) {
+    const secs = parseInt(raw, 10);
+    if (!Number.isNaN(secs)) return Math.min(secs * 1000, 30000);
+    const when = Date.parse(raw);
+    if (!Number.isNaN(when)) return Math.max(0, Math.min(when - Date.now(), 30000));
+  }
+  return Math.min(400 * 2 ** attempt, 8000) + Math.floor(Math.random() * 250);
+}
+
+// Progress is derived from what each chunk actually holds, never accumulated.
+// Accumulating double-counts every retried byte, so the bar runs backwards
+// exactly when the download is in trouble.
+function recountProgress(download) {
+  let total = 0;
+  for (const c of download.chunks) total += c.downloaded;
+  download.downloadedBytes = total;
+  return total;
+}
+
+// Probing hits rate limiters too: a 429 on the HEAD must not kill a download
+// before it starts. Non-retryable statuses (405, 403) return at once so the
+// caller can take its fallback path.
+async function fetchRetrying(url, init) {
+  let res = null;
+  for (let attempt = 0; ; attempt++) {
+    res = await fetch(url, init);
+    if (res.ok) return res;
+    if (!RETRYABLE_STATUS.has(res.status) || attempt >= MAX_CHUNK_RETRIES) return res;
+    await sleep(retryDelay(attempt, res));
+  }
+}
+
 async function probeUrl(url) {
   let res;
   try {
-    res = await fetch(url, { method: 'HEAD' });
     // A non-2xx HEAD (e.g. 405) won't carry real headers — fall to the GET probe.
+    res = await fetchRetrying(url, { method: 'HEAD' });
     if (!res.ok) throw new Error('HEAD ' + res.status);
   } catch {
     // HEAD failed (CORS/opaque/405). Send a credentials GET for the first byte only.
-    res = await fetch(url, { credentials: 'include' });
+    res = await fetchRetrying(url, { credentials: 'include' });
     if (!res.ok) throw new Error('GET probe ' + res.status);
   }
   const contentLength = parseInt(res.headers.get('content-length') || '0');
@@ -255,12 +323,16 @@ async function probeUrl(url) {
   const contentType = res.headers.get('content-type') || '';
   const disposition = res.headers.get('content-disposition') || '';
   const filename = extractFilenameFromDisposition(disposition) || getFilenameFromUrl(url);
-  return { contentLength, supportsRange, mimeType: contentType.split(';')[0], filename };
+  // Carried on every part so a mirror serving a different build cannot be
+  // stitched into the middle of this one: the mismatch is refused, not merged.
+  const ifRange = res.headers.get('etag') || res.headers.get('last-modified') || null;
+  return { contentLength, supportsRange, mimeType: contentType.split(';')[0], filename, ifRange };
 }
 
 // ─── MULTI-THREADED CHUNKED DOWNLOAD ─────────────────────────────────────
-async function chunkedDownload(downloadId, url, totalSize) {
+async function chunkedDownload(downloadId, url, probe, signal) {
   const download = activeDownloads.get(downloadId);
+  const totalSize = probe.contentLength;
   const chunkSize = Math.ceil(totalSize / CHUNK_COUNT);
   const chunks = [];
 
@@ -291,49 +363,86 @@ async function chunkedDownload(downloadId, url, totalSize) {
   }, 800);
 
   try {
-    const results = await Promise.all(chunks.map(chunk => downloadChunk(downloadId, url, chunk)));
+    const results = await new Promise((resolve, reject) => {
+      const out = new Array(chunks.length);
+      let settled = false;
+      let finished = 0;
+
+      chunks.forEach((chunk, index) => {
+        downloadChunk(downloadId, url, chunk, probe, signal).then((result) => {
+          out[index] = result;
+          if (settled) return;
+          if (++finished === chunks.length) {
+            settled = true;
+            resolve(out);
+          }
+        }).catch((err) => {
+          if (settled) return;
+          settled = true;
+          // Stop the lanes that are still running — the first failure decides.
+          download.controller.abort();
+          reject(err);
+        });
+      });
+    });
+
     // Server ignored ranges → results are full-body reads, unusable. Fall back.
     if (results.includes('range-ignored')) throw new RangeIgnoreError();
+
+    // Every part is length-checked before assembly. The total can come out
+    // right while individual parts are wrong, which saves a complete-looking
+    // file that nothing can open.
+    const problems = chunks
+      .filter(c => !c.data || c.data.byteLength !== c.end - c.start + 1)
+      .map(c => `${c.index}:${c.data ? c.data.byteLength : 0}/${c.end - c.start + 1}`);
+    if (problems.length) throw new FallbackError('part size mismatch ' + problems.join(' '));
+
+    // Assemble file
+    const finalBuffer = new Uint8Array(totalSize);
+    for (const chunk of chunks) finalBuffer.set(new Uint8Array(chunk.data), chunk.start);
+    return finalBuffer.buffer;
+
   } finally {
     clearInterval(speedInterval);
   }
-
-  // Assemble file
-  const finalBuffer = new Uint8Array(totalSize);
-  for (const chunk of chunks) {
-    if (chunk.data) {
-      finalBuffer.set(new Uint8Array(chunk.data), chunk.start);
-    }
-  }
-
-  return finalBuffer.buffer;
 }
 
-class RangeIgnoreError extends Error {}
-
 // ─── DOWNLOAD A SINGLE CHUNK ──────────────────────────────────────────────
-async function downloadChunk(downloadId, url, chunk) {
+// A new AbortController per chunk attempt would be cleaner, but the download's
+// signal is what matters: it is the same controller the caller aborts.
+async function downloadChunk(downloadId, url, chunk, probe, signal) {
   const download = activeDownloads.get(downloadId);
   if (!download) return;
 
-  chunk.status = 'downloading';
-  const maxRetries = 3;
+  const expected = chunk.end - chunk.start + 1;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+    if (signal.aborted) throw new AbortErrorFromAbort();
+    chunk.status = 'downloading';
+
+    let res = null;
     try {
-      const res = await fetch(url, {
-        headers: { 'Range': `bytes=${chunk.start}-${chunk.end}` },
-        credentials: 'include'
-      });
+      const headers = { 'Range': `bytes=${chunk.start}-${chunk.end}` };
+      if (probe.ifRange) headers['If-Range'] = probe.ifRange;
+
+      res = await fetch(url, { headers, credentials: 'include', signal });
 
       // Server must answer the byte range explicitly, or we'd assemble garbage.
       if (res.status === 200) return 'range-ignored';
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        if (res.status === 416) throw new FallbackError(`HTTP 416 on chunk ${chunk.index}`);
+        throw RETRYABLE_STATUS.has(res.status)
+          ? new Error(`HTTP ${res.status}`)
+          : new FatalHttpError(`HTTP ${res.status}`);
+      }
 
       const reader = res.body.getReader();
       const buffers = [];
       let totalRead = 0;
-      let lastReported = chunk.downloaded;
+      // A retried chunk restarts from zero, so its old byte count must not stay
+      // in the progress total.
+      chunk.downloaded = 0;
+      recountProgress(download);
 
       while (true) {
         const { done, value } = await reader.read();
@@ -341,13 +450,11 @@ async function downloadChunk(downloadId, url, chunk) {
         buffers.push(value);
         totalRead += value.length;
         chunk.downloaded = totalRead;
-
-        // Progress = previous attempt's bytes + this attempt's fresh bytes
-        download.downloadedBytes += (totalRead - lastReported);
-        lastReported = totalRead;
+        recountProgress(download);
       }
 
-      // Combine chunk buffers
+      if (totalRead !== expected) throw new Error(`short chunk (${totalRead}/${expected})`);
+
       const combined = new Uint8Array(totalRead);
       let pos = 0;
       for (const buf of buffers) {
@@ -355,25 +462,56 @@ async function downloadChunk(downloadId, url, chunk) {
         pos += buf.length;
       }
       chunk.data = combined.buffer;
+      chunk.downloaded = totalRead;
       chunk.status = 'done';
+      recountProgress(download);
       return 'ok';
 
     } catch (err) {
-      chunk.status = 'retrying';
-      if (attempt === maxRetries - 1) {
+      if (signal.aborted && !(err instanceof FallbackError)) throw new AbortErrorFromAbort();
+
+      // A 403/404 will survive every retry, but a plain GET sometimes works
+      // where a Range request was refused — let the single path try.
+      if (err instanceof FatalHttpError) throw new FallbackError(err.message);
+      if (attempt === MAX_CHUNK_RETRIES) {
         chunk.status = 'error';
-        throw new Error(`Chunk ${chunk.index} failed: ${err.message}`);
+        throw new FallbackError(`chunk ${chunk.index} failed: ${err.message}`);
       }
-      await sleep(500 * (attempt + 1));
+      chunk.status = 'retrying';
+      chunk.downloaded = 0;
+      recountProgress(download);
+      broadcastUpdate(downloadId);
+      await sleep(retryDelay(attempt, res));
     }
   }
 }
 
+// The DOMException is not always instanceof Error across contexts; this keeps
+// the abort path distinguishable from a retryable network failure.
+class AbortErrorFromAbort extends Error {
+  constructor() { super('aborted'); this.name = 'AbortError'; }
+}
+
 // ─── SINGLE CONNECTION DOWNLOAD ───────────────────────────────────────────
-async function singleDownload(downloadId, url) {
+async function singleDownload(downloadId, url, signal) {
   const download = activeDownloads.get(downloadId);
-  const res = await fetch(url, { credentials: 'include' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  download.chunks = [];
+  download.downloadedBytes = 0;
+
+  let res;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(url, { credentials: 'include', signal });
+      if (res.ok) break;
+      throw RETRYABLE_STATUS.has(res.status)
+        ? new Error(`HTTP ${res.status}`)
+        : new FatalHttpError(`HTTP ${res.status}`);
+    } catch (err) {
+      if (signal.aborted) throw new AbortErrorFromAbort();
+      if (err instanceof FatalHttpError || attempt >= MAX_CHUNK_RETRIES) throw err;
+      await sleep(retryDelay(attempt, res));
+    }
+  }
 
   const reader = res.body.getReader();
   const buffers = [];

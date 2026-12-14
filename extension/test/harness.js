@@ -17,9 +17,21 @@ const BEHAVIOR = {
   '/ignorerange': { acceptRanges: 'bytes', ignoreRange: true,  noHead: false, size: null },
   '/noaccept':    { acceptRanges: null,    ignoreRange: false, noHead: false, size: null },
   '/small':       { acceptRanges: 'bytes', ignoreRange: false, noHead: false, size: 5 * 1024 },
+  // every range reply is half-length — the short-read case
+  '/short':       { acceptRanges: 'bytes', ignoreRange: false, noHead: false, short: true, size: null },
+  // first N requests are 429 with Retry-After, then normal
+  '/ratelimit':   { acceptRanges: 'bytes', ignoreRange: false, noHead: false, rateLimit: 4, size: null },
+  // range requests 403, plain GET is fine
+  '/forbidden':   { acceptRanges: 'bytes', ignoreRange: false, noHead: false, forbidRange: true, size: null },
+  // every range attempt 500s: lanes must exhaust and fall back
+  '/failrange':   { acceptRanges: 'bytes', ignoreRange: false, noHead: false, failRange: true, size: null },
+  // GET is permanently 404: nothing can succeed
+  '/dead':        { acceptRanges: 'bytes', ignoreRange: false, noHead: false, failGet: true, size: null },
 }
 
 let PORT = 0
+
+const hits = {}
 
 const server = http.createServer((req, res) => {
   const pathname = req.url.split('?')[0]
@@ -31,6 +43,14 @@ const server = http.createServer((req, res) => {
     res.writeHead(405); res.end(); return
   }
 
+  hits[pathname] = (hits[pathname] || 0) + 1
+  if (b.rateLimit && hits[pathname] <= b.rateLimit) {
+    res.writeHead(429, { 'Retry-After': '0' }); res.end(); return
+  }
+  if (b.failGet) { res.writeHead(404); res.end(); return }
+  if (b.forbidRange && range) { res.writeHead(403); res.end(); return }
+  if (b.failRange && range) { res.writeHead(500); res.end(); return }
+
   let start = 0, end = size - 1, status = 200
   if (b.ignoreRange) {
     status = 200
@@ -39,7 +59,10 @@ const server = http.createServer((req, res) => {
     if (m) { start = +m[1]; end = Math.min(+m[2], size - 1); status = 206 }
   }
 
+  // a short read: claim the range, deliver half of it
+  if (b.short && status === 206) end = start + Math.floor((end - start + 1) / 2) - 1
   const headers = { 'Content-Length': String(end - start + 1), 'Content-Type': 'application/octet-stream' }
+  headers['ETag'] = '"test-etag"'
   if (b.acceptRanges) headers['Accept-Ranges'] = b.acceptRanges
   res.writeHead(status, headers)
   res.end(fileBytes.slice(start, end + 1))
@@ -85,7 +108,7 @@ function loadBackground() {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'offscreen.js'), 'utf8'), offscreenSandbox)
 
   const sandbox = {
-    chrome, fetch: global.fetch, URL, Blob, BroadcastChannel,
+    chrome, fetch: global.fetch, URL, Blob, BroadcastChannel, AbortController,
     setTimeout, clearTimeout, setInterval, clearInterval, console,
     Math, Date, Promise, Map, Set, Uint8Array, ArrayBuffer, parseInt, JSON,
   }
@@ -177,6 +200,97 @@ async function runAll() {
     await T('range-lying server completes via single fallback', () => {
       const d = Array.from(ctx.t.activeDownloads.values())[0]
       assert.strictEqual(d.status, 'completed')
+    })
+  }
+
+  // short range replies: every part under-delivers, lanes exhaust, single
+  // connection finishes the file. Proves the part-size check is wired to the
+  // fallback and not just to a nicer error message.
+  {
+    const ctx = loadBackground()
+    let savedUrl = null
+    const origDownload = ctx.chrome.downloads.download
+    ctx.chrome.downloads.download = (o, cb) => { if (o.url.startsWith('blob:')) savedUrl = o.url; return origDownload(o, cb) }
+    await ctx.t.startTurboDownload(url('/short'), 'short.bin')
+    await sleep(9000)
+    await T('short parts fall back and still save exact bytes', async () => {
+      assert.ok(savedUrl, 'nothing saved')
+      const buf = Buffer.from(await (await fetch(savedUrl)).arrayBuffer())
+      assert.strictEqual(buf.length, FILE_SIZE)
+      assert.strictEqual(buf[FILE_SIZE - 1], fileBytes[FILE_SIZE - 1])
+    })
+    await T('short parts end completed, not error', () => {
+      const d = Array.from(ctx.t.activeDownloads.values())[0]
+      assert.strictEqual(d.status, 'completed')
+    })
+  }
+
+  // 429 on the first requests with Retry-After: retried, never fatal
+  {
+    const ctx = loadBackground()
+    await ctx.t.startTurboDownload(url('/ratelimit'), 'rl.bin')
+    await sleep(1200)
+    await T('429 with Retry-After retries instead of failing', () => {
+      const d = Array.from(ctx.t.activeDownloads.values())[0]
+      assert.strictEqual(d.status, 'completed')
+    })
+  }
+
+  // 403 on Range but 200 on plain GET: fatal for the range path, and the
+  // single connection must still deliver the file
+  {
+    const ctx = loadBackground()
+    let savedUrl = null
+    const origDownload = ctx.chrome.downloads.download
+    ctx.chrome.downloads.download = (o, cb) => { if (o.url.startsWith('blob:')) savedUrl = o.url; return origDownload(o, cb) }
+    await ctx.t.startTurboDownload(url('/forbidden'), 'forbidden.bin')
+    await sleep(1200)
+    await T('range 403 falls back to single connection and completes', async () => {
+      const d = Array.from(ctx.t.activeDownloads.values())[0]
+      assert.strictEqual(d.status, 'completed')
+      const buf = Buffer.from(await (await fetch(savedUrl)).arrayBuffer())
+      assert.strictEqual(buf.length, FILE_SIZE)
+    })
+  }
+
+  // every range attempt 500s: lanes must give up fast and fall back
+  {
+    const ctx = loadBackground()
+    await ctx.t.startTurboDownload(url('/failrange'), 'failrange.bin')
+    await sleep(2500)
+    await T('permanent 500 on ranges falls back to single connection', () => {
+      const d = Array.from(ctx.t.activeDownloads.values())[0]
+      assert.strictEqual(d.status, 'completed')
+    })
+  }
+
+  // nothing works: ERROR, and progress must freeze there (no lanes left running)
+  {
+    const ctx = loadBackground()
+    await ctx.t.startTurboDownload(url('/dead'), 'dead.bin')
+    await sleep(800)
+    const d = Array.from(ctx.t.activeDownloads.values())[0]
+    await T('dead host reports error', () => assert.strictEqual(d.status, 'error'))
+    const frozen = d.downloadedBytes
+    await sleep(900)
+    await T('progress does not creep after error', () => assert.strictEqual(d.downloadedBytes, frozen))
+    await T('error leaves no live readers', () => {
+      assert.ok(d.controller.signal.aborted, 'controller not aborted on error')
+    })
+  }
+
+  // progress derived from held bytes: after a retry it must not exceed reality
+  {
+    const ctx = loadBackground()
+    await ctx.t.startTurboDownload(url('/ratelimit'), 'mono.bin')
+    let worst = 0
+    for (let i = 0; i < 12; i++) {
+      await sleep(100)
+      const d = Array.from(ctx.t.activeDownloads.values())[0]
+      worst = Math.max(worst, d.downloadedBytes || 0)
+    }
+    await T('progress never exceeds file size during retries', () => {
+      assert.ok(worst <= FILE_SIZE, `progress hit ${worst} of ${FILE_SIZE}`)
     })
   }
 
