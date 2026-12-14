@@ -1,0 +1,18 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# throwaway Chrome profiles used for manual/CDP testing
+/chrome-test-profile/
+/t1/
+
+# per-session agent scratch
+.remember/
+.impeccable/
+
+# editor / OS noise
+Thumbs.db
+desktop.ini
+.DS_Store
+*.zip
+*.crx
+*.pem
