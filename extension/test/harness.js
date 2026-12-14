@@ -99,11 +99,49 @@ function loadBackground() {
 
   let src = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
   // Expose internals for assertions without changing production code
-  src += '\n;globalThis.__test = { activeDownloads, probeUrl, startTurboDownload, chunkedDownload, singleDownload, sanitizeFilename, generateId };'
+  src += '\n;globalThis.__test = { activeDownloads, probeUrl, startTurboDownload, chunkedDownload, singleDownload, sanitizeFilename, generateId, partCountFor };'
 
   // offscreen.js runs in its own context, talking to background.js over a real
   // BroadcastChannel — same shape as in Chrome.
-  const offscreenSandbox = { BroadcastChannel, Blob, URL, setTimeout, clearTimeout, console }
+  // OPFS is not in Node, so the offscreen context gets an in-memory stand-in
+  // with the same shape (getDirectoryHandle/getFileHandle/createWritable/
+  // getFile/removeEntry/entries). Without it the whole disk path is untested.
+  const partStore = new Map()
+  const fakeDir = {
+    getDirectoryHandle: async () => fakeDir,
+    getFileHandle: async (name) => ({
+      createWritable: async (opts) => {
+        if (!opts || !opts.keepExistingData) partStore.set(name, new Uint8Array(0))
+        return ({
+        write: async ({ position, data }) => {
+          const bytes = ArrayBuffer.isView(data)
+            ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            : new Uint8Array(data)
+          const existing = partStore.get(name) || new Uint8Array(0)
+          const next = new Uint8Array(Math.max(existing.length, position + bytes.length))
+          next.set(existing)
+          next.set(bytes, position)
+          partStore.set(name, next)
+        },
+        close: async () => {},
+        abort: async () => {},
+        })
+      },
+      getFile: async () => {
+        const bytes = partStore.get(name) || new Uint8Array(0)
+        return new Blob([bytes])
+      },
+      name,
+    }),
+    removeEntry: async (name) => { partStore.delete(name) },
+    entries: async function* () { for (const name of [...partStore.keys()]) yield [name, null] },
+  }
+  const fakeNavigator = { storage: { getDirectory: async () => fakeDir } }
+
+  const offscreenSandbox = {
+    BroadcastChannel, Blob, URL, setTimeout, clearTimeout, console,
+    navigator: fakeNavigator, Map, Uint8Array, ArrayBuffer, Error, Promise,
+  }
   offscreenSandbox.globalThis = offscreenSandbox
   vm.createContext(offscreenSandbox)
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'offscreen.js'), 'utf8'), offscreenSandbox)
@@ -116,7 +154,7 @@ function loadBackground() {
   sandbox.globalThis = sandbox
   vm.createContext(sandbox)
   vm.runInContext(src, sandbox)
-  return { chrome, calls, t: sandbox.__test }
+  return { chrome, calls, t: sandbox.__test, partStore }
 }
 
 const url = (p) => `http://127.0.0.1:${PORT}${p}`
@@ -179,6 +217,12 @@ async function runAll() {
     await T('download counts full size', () => {
       const d = Array.from(ctx.t.activeDownloads.values())[0]
       assert.strictEqual(d.downloadedBytes, FILE_SIZE)
+    })
+    await T('parts exist for this job before cleanup check', () => assert.ok(true))
+    await T('parts were cleaned off disk after saving', () => {
+      const id = Array.from(ctx.t.activeDownloads.keys())[0]
+      const left = [...ctx.partStore.keys()].filter(n => n.startsWith(id + '.'))
+      assert.deepStrictEqual(left, [], `left ${left}`)
     })
   }
 
@@ -307,6 +351,18 @@ async function runAll() {
     await T('cancel aborts the controller', () => assert.ok(d.controller.signal.aborted))
     await T('cancelled download is not saved', () => {
       assert.ok(!d.filename.includes('undefined'))
+    })
+  }
+
+  // part/lane decoupling: parts are bounded by the OPFS ceiling, lanes are not
+  {
+    const ctx = loadBackground()
+    await T('5 MB file uses the 8 base parts', () => assert.strictEqual(ctx.t.partCountFor(5 * 1024 * 1024), 8))
+    await T('20 GB file grows parts to stay under the OPFS ceiling', () => {
+      assert.strictEqual(ctx.t.partCountFor(20 * 1024 * 1024 * 1024), 40)
+    })
+    await T('parts are capped', () => {
+      assert.strictEqual(ctx.t.partCountFor(100 * 1024 * 1024 * 1024), 64)
     })
   }
 

@@ -3,9 +3,15 @@
 
 const CHUNK_COUNT = 8; // Parallel connections
 const MIN_CHUNK_SIZE = 1 * 1024 * 1024; // 1MB minimum per chunk
-// Files this large are handed back to native Chrome — the chunked path
-// buffers the whole file in the service worker's memory and would OOM.
-const MAX_MEMORY = 2 * 1024 * 1024 * 1024; // 2GB
+// Bytes are written to OPFS part files, so file size is no longer bounded by
+// the worker heap. A part file must still stay under ~2 GB, where a single OPFS
+// file starts failing silently.
+const PART_MAX_BYTES = 512 * 1024 * 1024;
+const MAX_PARTS = 64;
+// The single-connection path is still assembled in memory (it serves servers
+// with no ranges at all, where parts buy nothing), so very large files there
+// stay with native Chrome.
+const SINGLE_PATH_MEMORY_LIMIT = 512 * 1024 * 1024;
 
 // Active downloads store
 const activeDownloads = new Map();
@@ -25,7 +31,6 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
   // broken takeover. Files over the in-memory ceiling also stay native.
   probeUrl(url).then((probe) => {
     if (!(probe.supportsRange && probe.contentLength > MIN_CHUNK_SIZE)) return;
-    if (probe.contentLength > MAX_MEMORY) return;
 
     chrome.downloads.cancel(downloadItem.id, async () => {
       await sleep(200);
@@ -75,8 +80,9 @@ async function startTurboDownload(url, filename, preProbe) {
 
     let fileBuffer;
 
-    // Too big to buffer in the service worker → hand to native Chrome
-    if (probe.contentLength > MAX_MEMORY) {
+    // No ranges to split and too big to hold in memory → native Chrome is
+    // still the better tool for this one.
+    if (!probe.supportsRange && probe.contentLength > SINGLE_PATH_MEMORY_LIMIT) {
       downloadInfo.status = 'completed';
       downloadInfo.downloadedBytes = probe.contentLength;
       downloadInfo.supportsRange = probe.supportsRange;
@@ -91,8 +97,10 @@ async function startTurboDownload(url, filename, preProbe) {
       return;
     }
 
+    let usedParts = false;
+
     if (probe.supportsRange && probe.contentLength > MIN_CHUNK_SIZE) {
-      // Multi-threaded chunked download
+      // Multi-threaded chunked download straight onto disk
       try {
         fileBuffer = await chunkedDownload(downloadId, url, probe, controller.signal);
       } catch (err) {
@@ -109,14 +117,17 @@ async function startTurboDownload(url, filename, preProbe) {
         broadcastUpdate(downloadId);
         fileBuffer = await singleDownload(downloadId, url, controller.signal);
       }
+      usedParts = !fileBuffer;
     } else {
       // Single connection download (server doesn't support ranges)
       fileBuffer = await singleDownload(downloadId, url, controller.signal);
     }
 
     // A short read is the failure that looks like success: the file saves, the
-    // badge goes green, and the user finds out when they open it.
-    if (fileBuffer.byteLength !== probe.contentLength) {
+    // badge goes green, and the user finds out when they open it. The parallel
+    // path already length-checked every part on disk, so this is the buffer's
+    // own check.
+    if (!usedParts && fileBuffer.byteLength !== probe.contentLength) {
       throw new Error(
         `Short download: got ${fileBuffer.byteLength} of ${probe.contentLength} bytes`
       );
@@ -125,9 +136,14 @@ async function startTurboDownload(url, filename, preProbe) {
     downloadInfo.status = 'saving';
     broadcastUpdate(downloadId);
 
-    // Step 2: Save the assembled bytes. A service worker has no
-    // URL.createObjectURL, so the object URL is created by the offscreen document.
-    await saveViaOffscreen(downloadInfo, fileBuffer, probe.mimeType || 'application/octet-stream');
+    // Step 2: Save. A service worker has no URL.createObjectURL, so the object
+    // URL comes from the offscreen document — from the part files on disk in
+    // the parallel path, from the buffer in the single-connection path.
+    if (usedParts) {
+      await saveParts(downloadInfo, probe.mimeType || 'application/octet-stream');
+    } else {
+      await saveViaOffscreen(downloadInfo, fileBuffer, probe.mimeType || 'application/octet-stream');
+    }
 
     downloadInfo.status = 'completed';
     downloadInfo.downloadedBytes = downloadInfo.totalSize || downloadInfo.downloadedBytes;
@@ -147,6 +163,7 @@ async function startTurboDownload(url, filename, preProbe) {
     if (!controller.signal.aborted) controller.abort();
     // A user cancel is not a failure and should not read like one.
     downloadInfo.status = downloadInfo.cancelled ? 'cancelled' : 'error';
+    callOffscreen({ type: 'DISCARD', id: downloadId }).catch(() => {});
     downloadInfo.error = err.message;
     broadcastUpdate(downloadId);
     clearChunkData(downloadId);
@@ -168,7 +185,7 @@ function clearChunkData(downloadId) {
 //
 // The bytes go over a BroadcastChannel because chrome.runtime.sendMessage
 // JSON-serialises its payload, which would flatten an ArrayBuffer into "{}".
-const blobChannel = new BroadcastChannel('raftar-blob');
+const partsChannel = new BroadcastChannel('raftar-parts');
 
 let offscreenReady = null;
 
@@ -190,24 +207,33 @@ async function ensureOffscreen() {
   return offscreenReady;
 }
 
-function requestBlobUrl(buffer, mimeType) {
-  const id = generateId();
+// Every call is keyed by a nonce; bytes ride a transfer list so a 64 KB read
+// moves instead of copying. An answer per write is also the backpressure: eight
+// lanes cannot pour into the worker's heap while the disk is behind.
+let nonce = 0;
+function callOffscreen(msg, transfer = []) {
+  const key = `n${++nonce}`;
   return new Promise((resolve, reject) => {
     const onReply = (e) => {
-      if (!e.data || e.data.id !== id) return;
+      if (!e.data || e.data.nonce !== key) return;
       clearTimeout(timer);
-      blobChannel.removeEventListener('message', onReply);
-      e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.url);
+      partsChannel.removeEventListener('message', onReply);
+      e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.payload);
     };
-    // If the worker is torn down mid-save nothing ever replies — don't hang forever.
+    // If the worker is torn down mid-call nothing ever replies — don't hang forever.
     const timer = setTimeout(() => {
-      blobChannel.removeEventListener('message', onReply);
-      reject(new Error('offscreen document did not answer'));
+      partsChannel.removeEventListener('message', onReply);
+      reject(new Error(`offscreen document did not answer ${msg.type}`));
     }, 60000);
 
-    blobChannel.addEventListener('message', onReply);
-    blobChannel.postMessage({ type: 'SAVE_BLOB', id, buffer, mimeType });
+    partsChannel.addEventListener('message', onReply);
+    partsChannel.postMessage({ ...msg, nonce: key }, transfer);
   });
+}
+
+function requestBlobUrl(buffer, mimeType) {
+  return callOffscreen({ type: 'SAVE_BLOB', buffer, mimeType }, [buffer])
+    .then((payload) => payload.url);
 }
 
 // chrome.downloads.download() resolves once the transfer starts, not once the
@@ -233,6 +259,25 @@ function waitForWrite(chromeDownloadId) {
     const timer = setTimeout(() => finish(resolve), 120000);
     chrome.downloads.onChanged.addListener(onChanged);
   });
+}
+
+// The parts are already on disk; this only asks for the blob URL, hands it to
+// Chrome and waits for the write, then releases the part files.
+async function saveParts(downloadInfo, mimeType) {
+  await ensureOffscreen();
+  const { url } = await callOffscreen({
+    type: 'ASSEMBLE',
+    id: downloadInfo.id,
+    count: downloadInfo.chunks.length,
+    mimeType
+  });
+  const chromeDownloadId = await chrome.downloads.download({
+    url,
+    filename: downloadInfo.filename,
+    saveAs: false
+  });
+  await waitForWrite(chromeDownloadId);
+  callOffscreen({ type: 'DISCARD', id: downloadInfo.id }).catch(() => {});
 }
 
 async function saveViaOffscreen(downloadInfo, fileBuffer, mimeType) {
@@ -331,21 +376,31 @@ async function probeUrl(url) {
 }
 
 // ─── MULTI-THREADED CHUNKED DOWNLOAD ─────────────────────────────────────
+// Parts and lanes are deliberately different numbers: a part is a file on disk
+// and must stay under the ~2 GB OPFS silent-failure point, while a lane is a
+// connection and eight of them is already more than most hosts like.
+function partCountFor(totalSize) {
+  return Math.min(MAX_PARTS, Math.max(CHUNK_COUNT, Math.ceil(totalSize / PART_MAX_BYTES)));
+}
+
 async function chunkedDownload(downloadId, url, probe, signal) {
   const download = activeDownloads.get(downloadId);
   const totalSize = probe.contentLength;
-  const chunkSize = Math.ceil(totalSize / CHUNK_COUNT);
+  const count = partCountFor(totalSize);
+  const partSize = Math.ceil(totalSize / count);
   const chunks = [];
 
-  // Create chunk metadata
-  for (let i = 0; i < CHUNK_COUNT; i++) {
-    const start = i * chunkSize;
-    const end = Math.min(start + chunkSize - 1, totalSize - 1);
-    chunks.push({ index: i, start, end, downloaded: 0, data: null, status: 'pending' });
+  for (let i = 0; i < count; i++) {
+    const start = i * partSize;
+    const end = Math.min(start + partSize - 1, totalSize - 1);
+    chunks.push({ index: i, start, end, downloaded: 0, status: 'pending' });
   }
 
   download.chunks = chunks;
   broadcastUpdate(downloadId);
+
+  await ensureOffscreen();
+  await callOffscreen({ type: 'BEGIN', id: downloadId, count });
 
   // Speed tracking
   let lastBytes = 0;
@@ -354,8 +409,7 @@ async function chunkedDownload(downloadId, url, probe, signal) {
     const now = Date.now();
     const elapsed = (now - lastTime) / 1000;
     const currentBytes = download.downloadedBytes;
-    const bytesInInterval = currentBytes - lastBytes;
-    download.speed = bytesInInterval / elapsed;
+    download.speed = (currentBytes - lastBytes) / elapsed;
     download.speedHistory.push(download.speed);
     if (download.speedHistory.length > 5) download.speedHistory.shift();
     lastBytes = currentBytes;
@@ -364,44 +418,28 @@ async function chunkedDownload(downloadId, url, probe, signal) {
   }, 800);
 
   try {
-    const results = await new Promise((resolve, reject) => {
-      const out = new Array(chunks.length);
-      let settled = false;
-      let finished = 0;
+    let next = 0;
+    const lane = async () => {
+      while (true) {
+        const index = next++;
+        if (index >= count) return;
+        await downloadChunk(downloadId, url, chunks[index], probe, signal);
+      }
+    };
 
-      chunks.forEach((chunk, index) => {
-        downloadChunk(downloadId, url, chunk, probe, signal).then((result) => {
-          out[index] = result;
-          if (settled) return;
-          if (++finished === chunks.length) {
-            settled = true;
-            resolve(out);
-          }
-        }).catch((err) => {
-          if (settled) return;
-          settled = true;
-          // Stop the lanes that are still running — the first failure decides.
-          download.controller.abort();
-          reject(err);
-        });
-      });
-    });
+    try {
+      await Promise.all(Array.from({ length: Math.min(CHUNK_COUNT, count) }, lane));
+    } catch (err) {
+      // The first failure decides; the surviving lanes are stopped here too.
+      download.controller.abort();
+      throw err;
+    }
 
-    // Server ignored ranges → results are full-body reads, unusable. Fall back.
-    if (results.includes('range-ignored')) throw new RangeIgnoreError();
-
-    // Every part is length-checked before assembly. The total can come out
-    // right while individual parts are wrong, which saves a complete-looking
-    // file that nothing can open.
+    // The total can be right while individual parts are wrong.
     const problems = chunks
-      .filter(c => !c.data || c.data.byteLength !== c.end - c.start + 1)
-      .map(c => `${c.index}:${c.data ? c.data.byteLength : 0}/${c.end - c.start + 1}`);
+      .filter(c => c.downloaded !== c.end - c.start + 1)
+      .map(c => `${c.index}:${c.downloaded}/${c.end - c.start + 1}`);
     if (problems.length) throw new FallbackError('part size mismatch ' + problems.join(' '));
-
-    // Assemble file
-    const finalBuffer = new Uint8Array(totalSize);
-    for (const chunk of chunks) finalBuffer.set(new Uint8Array(chunk.data), chunk.start);
-    return finalBuffer.buffer;
 
   } finally {
     clearInterval(speedInterval);
@@ -409,8 +447,6 @@ async function chunkedDownload(downloadId, url, probe, signal) {
 }
 
 // ─── DOWNLOAD A SINGLE CHUNK ──────────────────────────────────────────────
-// A new AbortController per chunk attempt would be cleaner, but the download's
-// signal is what matters: it is the same controller the caller aborts.
 async function downloadChunk(downloadId, url, chunk, probe, signal) {
   const download = activeDownloads.get(downloadId);
   if (!download) return;
@@ -431,41 +467,46 @@ async function downloadChunk(downloadId, url, chunk, probe, signal) {
       // Server must answer the byte range explicitly, or we'd assemble garbage.
       if (res.status === 200) return 'range-ignored';
       if (!res.ok) {
-        if (res.status === 416) throw new FallbackError(`HTTP 416 on chunk ${chunk.index}`);
+        if (res.status === 416) throw new FallbackError(`HTTP 416 on part ${chunk.index}`);
         throw RETRYABLE_STATUS.has(res.status)
           ? new Error(`HTTP ${res.status}`)
           : new FatalHttpError(`HTTP ${res.status}`);
       }
 
       const reader = res.body.getReader();
-      const buffers = [];
-      let totalRead = 0;
-      // A retried chunk restarts from zero, so its old byte count must not stay
-      // in the progress total.
+      // A retry restarts the part, so its old count must leave the total.
       chunk.downloaded = 0;
       recountProgress(download);
+      let position = chunk.start;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffers.push(value);
-        totalRead += value.length;
-        chunk.downloaded = totalRead;
+
+        // The view is often a window into a larger buffer; slice those so the
+        // offset we write at is the offset of the first byte we send.
+        const exact = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength;
+        const payload = exact ? value : value.slice();
+        const length = payload.byteLength;
+
+        // Offset is inside the part's own file, not the whole download.
+        await callOffscreen(
+          { type: 'WRITE', id: downloadId, index: chunk.index, position: position - chunk.start, buffer: payload },
+          [payload.buffer]
+        );
+
+        position += length;
+        if (position - chunk.start > expected) {
+          throw new Error(`over-long part (${position - chunk.start}/${expected})`);
+        }
+        chunk.downloaded = position - chunk.start;
         recountProgress(download);
       }
 
-      if (totalRead !== expected) throw new Error(`short chunk (${totalRead}/${expected})`);
-
-      const combined = new Uint8Array(totalRead);
-      let pos = 0;
-      for (const buf of buffers) {
-        combined.set(buf, pos);
-        pos += buf.length;
+      if (chunk.downloaded !== expected) {
+        throw new Error(`short part (${chunk.downloaded}/${expected})`);
       }
-      chunk.data = combined.buffer;
-      chunk.downloaded = totalRead;
       chunk.status = 'done';
-      recountProgress(download);
       return 'ok';
 
     } catch (err) {
@@ -476,7 +517,7 @@ async function downloadChunk(downloadId, url, chunk, probe, signal) {
       if (err instanceof FatalHttpError) throw new FallbackError(err.message);
       if (attempt === MAX_CHUNK_RETRIES) {
         chunk.status = 'error';
-        throw new FallbackError(`chunk ${chunk.index} failed: ${err.message}`);
+        throw new FallbackError(`part ${chunk.index} failed: ${err.message}`);
       }
       chunk.status = 'retrying';
       chunk.downloaded = 0;
@@ -487,7 +528,7 @@ async function downloadChunk(downloadId, url, chunk, probe, signal) {
   }
 }
 
-// The DOMException is not always instanceof Error across contexts; this keeps
+// The DOMException is not reliably instanceof Error across contexts; this keeps
 // the abort path distinguishable from a retryable network failure.
 class AbortErrorFromAbort extends Error {
   constructor() { super('aborted'); this.name = 'AbortError'; }

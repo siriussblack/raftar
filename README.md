@@ -22,6 +22,8 @@ Verified in real Chrome with a real file and a hash taken independently with
 | 1 MB single connection | 1048576 bytes, sha256 matches |
 | DONE timing | completion fires only after `chrome.downloads` reports `complete` |
 | Hostile host (429, 403 on Range, short parts, 500s) | falls back to single connection and still saves exact bytes |
+| 24 MB onto disk through OPFS part files | 25165824 bytes, sha256 matches, no full-file buffer |
+| Cancel mid-download | stops, reports Cancelled, writes nothing |
 
 Not verified:
 
@@ -45,18 +47,29 @@ Fixed in 1.1.0, each with a harness test that fails without the fix:
 - `If-Range: <ETag|Last-Modified>` on every part, so a mirror serving a
   different build is refused instead of stitched into the middle of a file.
 
+- Ranges are written straight to OPFS part files, so the worker heap no longer
+  limits file size and the old 2 GB `MAX_MEMORY` ceiling is gone. One file per
+  segment, each capped well under the ~2 GB point where a single OPFS file
+  starts failing silently; the finished file is a Blob over those part handles.
+- Cancel button per download.
+
 Still open:
 
-1. The whole file is buffered in the service worker, and `MAX_MEMORY` is 2 GB —
-   larger than the worker heap, so a big enough file OOMs before the
-   hand-back-to-Chrome branch is reached. Files above the ceiling currently go
-   to native Chrome rather than failing, but that is the fallback this project
-   wants to remove.
-2. Jobs live in worker memory only: an eviction mid-download loses the job with
-   no resume.
+1. Jobs live in worker memory only: an eviction mid-download loses the job with
+   no resume, and the part files are only swept on the next run's discard.
+2. A file above ~100 MB has not been run end to end — the host available while
+   building this rate-limited the IP. Nothing in the design is size-bounded any
+   more, but "not size-bounded" and "tested at size" are different claims.
 
-Fixing both means writing ranges to OPFS part files instead of memory. See
-`NOTICES.md` for the projects whose published measurements shaped that plan.
+See `NOTICES.md` for the projects whose published measurements shaped this plan.
+
+## What a run looks like
+
+Parts are written to the extension's own OPFS directory, assembled into a Blob
+that references them on disk, handed to `chrome.downloads`, and deleted once
+Chrome reports the write complete. The UI shows `📡 Probing` → `⚡ Downloading`
+→ `💾 Saving` → `✅ Done`; `Saving` is the honest wait for the disk, and `Done`
+only ever follows Chrome's own `complete` event.
 
 ## Install
 
@@ -84,8 +97,9 @@ checked against `Content-Length` before the file is written.
     node test/harness.js
 
 A Node/vm harness with a local HTTP server covering probe paths, range-lying
-servers, a 405-on-HEAD host, chunk assembly, short/429/403/500/404 behaviour and progress accounting. It passes
-22/22. It is not sufficient on its own: the sandbox provides Node's globals, so
+servers, a 405-on-HEAD host, chunk assembly, short/429/403/500/404 behaviour, progress accounting, cancel,
+OPFS part lifecycle (mocked in memory) and the part/lane split. It passes
+31/31. It is not sufficient on its own: the sandbox provides Node's globals, so
 it once stayed green while every real save threw — hence the real-Chrome row in
 the table above.
 
