@@ -9,9 +9,33 @@ Free and open source. No companion app, no account, no telemetry.
 **Not affiliated with Tonec Inc. or its product Internet Download Manager (IDM).**
 "IDM-style" is used descriptively only.
 
+## Features
+
+- **8 parallel `Range` connections** per download, with live speed, ETA and a bar
+  per connection in the popup.
+- **Writes to disk, not to memory.** Every range is written to its own OPFS part
+  file, so file size is not capped by the worker's heap.
+- **Automatic single-connection fallback** for servers that lie about ranges,
+  answer 403 to `Range`, or hand back short parts.
+- **Retries that respect the server:** exponential backoff, `Retry-After`
+  honoured, retries for 408/425/429/5xx, no pointless retry on 403/404/410.
+- **Cancel** any download mid-flight from its card.
+- **Integrity:** every part length-checked, the assembled length checked against
+  `Content-Length`, and `If-Range` sent so a mirror switching builds is refused
+  rather than stitched in.
+- **Takes over real downloads** instead of asking you to paste links — files
+  under 1 MB and hosts without range support stay with Chrome.
+- **Nothing external:** no companion app, no account, no telemetry. MIT.
+
+## Install
+
+    chrome://extensions → Developer mode → Load unpacked → this folder
+
+Then browse normally, or paste a URL into the popup.
+
 ## Status — read this before trusting it
 
-v1.0.0 is honest about its limits.
+v1.2.0 is honest about its limits.
 
 Verified in real Chrome with a real file and a hash taken independently with
 `curl`:
