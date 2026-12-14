@@ -23,6 +23,8 @@ Verified in real Chrome with a real file and a hash taken independently with
 | DONE timing | completion fires only after `chrome.downloads` reports `complete` |
 | Hostile host (429, 403 on Range, short parts, 500s) | falls back to single connection and still saves exact bytes |
 | 24 MB onto disk through OPFS part files | 25165824 bytes, sha256 matches, no full-file buffer |
+| Same download repeated | second file identical byte-for-byte, sha256 equal |
+| OPFS after both runs | zero part files left, storage usage back to 0 B |
 | Cancel mid-download | stops, reports Cancelled, writes nothing |
 
 Not verified:
