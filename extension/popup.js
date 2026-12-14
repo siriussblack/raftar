@@ -58,6 +58,7 @@ function getBadge(status) {
     error: '<span class="dl-status-badge badge-error">❌ Error</span>',
     probing: '<span class="dl-status-badge badge-probing">🔍 Probing</span>',
     saving: '<span class="dl-status-badge badge-saving">💾 Saving</span>',
+    cancelled: '<span class="dl-status-badge badge-error">⏹ Cancelled</span>',
   };
   return badges[status] || `<span class="dl-status-badge badge-probing">${status}</span>`;
 }
@@ -96,7 +97,7 @@ function renderDownloads(downloads) {
 
   // Sort: downloading first, then completed, then errors
   const sorted = [...downloads].sort((a, b) => {
-    const order = { downloading: 0, probing: 1, saving: 2, completed: 3, error: 4 };
+    const order = { downloading: 0, probing: 1, saving: 2, completed: 3, error: 4, cancelled: 5 };
     return (order[a.status] ?? 5) - (order[b.status] ?? 5);
   });
 
@@ -111,7 +112,8 @@ function renderDownloads(downloads) {
     let card = dlList.querySelector(`.dl-card[data-id="${d.id}"]`);
     const pct = getPercent(d);
     const isComplete = d.status === 'completed';
-    const isError = d.status === 'error';
+    const isError = d.status === 'error' || d.status === 'cancelled';
+    const isRunning = d.status === 'downloading' || d.status === 'saving' || d.status === 'probing';
 
     if (!card) {
       card = document.createElement('div');
@@ -150,6 +152,7 @@ function renderDownloads(downloads) {
             ${isError ? `<span style="color:var(--c-error)">❌ ${esc(d.error) || 'Failed'}</span>` : ''}
           </div>
         </div>
+        ${isRunning ? '<button class="dl-cancel" data-cancel="1" title="Cancel">✕</button>' : ''}
         ${getBadge(d.status)}
       </div>
       <div class="dl-progress-wrap">
@@ -178,6 +181,16 @@ chrome.runtime.onMessage.addListener((msg) => {
     // Merge update into cache and re-fetch
     fetchDownloads();
   }
+});
+
+// Card buttons are re-rendered on every poll, so delegate from the list.
+dlList.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-cancel]');
+  if (!btn) return;
+  const card = btn.closest('.dl-card');
+  if (!card) return;
+  btn.disabled = true;
+  chrome.runtime.sendMessage({ type: 'CANCEL_DOWNLOAD', id: card.dataset.id }, () => fetchDownloads());
 });
 
 // ─── ACTIONS ─────────────────────────────────────────────────────────────

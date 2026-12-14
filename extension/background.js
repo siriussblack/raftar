@@ -145,7 +145,8 @@ async function startTurboDownload(url, filename, preProbe) {
     // Stop anything still reading. Without this the remaining lanes keep the
     // worker alive and the bar keeps climbing under an ERROR badge.
     if (!controller.signal.aborted) controller.abort();
-    downloadInfo.status = 'error';
+    // A user cancel is not a failure and should not read like one.
+    downloadInfo.status = downloadInfo.cancelled ? 'cancelled' : 'error';
     downloadInfo.error = err.message;
     broadcastUpdate(downloadId);
     clearChunkData(downloadId);
@@ -585,9 +586,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
   }
 
+  if (msg.type === 'CANCEL_DOWNLOAD') {
+    const d = activeDownloads.get(msg.id);
+    if (d) {
+      d.cancelled = true;
+      if (d.controller) d.controller.abort();
+      broadcastUpdate(msg.id);
+    }
+    sendResponse({ ok: !!d });
+  }
+
   if (msg.type === 'CLEAR_COMPLETED') {
     for (const [id, d] of activeDownloads.entries()) {
-      if (d.status === 'completed' || d.status === 'error') activeDownloads.delete(id);
+      if (['completed', 'error', 'cancelled'].includes(d.status)) activeDownloads.delete(id);
     }
     sendResponse({ ok: true });
   }

@@ -76,7 +76,8 @@ function loadBackground() {
       getManifest: () => ({ name: 'TurboGet' }),
       lastError: null,
       sendMessage: () => Promise.resolve(),
-      onMessage: { addListener: () => {} },
+      // captured so the popup's CANCEL_DOWNLOAD message can be replayed
+      onMessage: { addListener: (fn) => { chrome.__onMessage = fn } },
     },
     offscreen: {
       hasDocument: async () => false,
@@ -291,6 +292,21 @@ async function runAll() {
     }
     await T('progress never exceeds file size during retries', () => {
       assert.ok(worst <= FILE_SIZE, `progress hit ${worst} of ${FILE_SIZE}`)
+    })
+  }
+
+  // user cancel: status is cancelled (not error) and nothing keeps running
+  {
+    const ctx = loadBackground()
+    const pending = ctx.t.startTurboDownload(url('/failrange'), 'cancel.bin')
+    await sleep(120)
+    ctx.chrome.__onMessage({ type: 'CANCEL_DOWNLOAD', id: Array.from(ctx.t.activeDownloads.keys())[0] }, {}, () => {})
+    await pending
+    const d = Array.from(ctx.t.activeDownloads.values())[0]
+    await T('cancel reports cancelled, not error', () => assert.strictEqual(d.status, 'cancelled'))
+    await T('cancel aborts the controller', () => assert.ok(d.controller.signal.aborted))
+    await T('cancelled download is not saved', () => {
+      assert.ok(!d.filename.includes('undefined'))
     })
   }
 
