@@ -99,7 +99,7 @@ checked against `Content-Length` before the file is written.
 A Node/vm harness with a local HTTP server covering probe paths, range-lying
 servers, a 405-on-HEAD host, chunk assembly, short/429/403/500/404 behaviour, progress accounting, cancel,
 OPFS part lifecycle (mocked in memory) and the part/lane split. It passes
-31/31. It is not sufficient on its own: the sandbox provides Node's globals, so
+30/30. It is not sufficient on its own: the sandbox provides Node's globals, so
 it once stayed green while every real save threw — hence the real-Chrome row in
 the table above.
 
