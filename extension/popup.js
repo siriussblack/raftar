@@ -32,18 +32,12 @@ function fmtEta(seconds) {
   return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
+// The extension itself is the icon — no emoji, so nothing depends on the
+// system emoji font and every card reads the same.
 function getFileIcon(filename) {
-  const ext = filename.split('.').pop().toLowerCase();
-  const icons = {
-    mp4: '🎬', mkv: '🎬', avi: '🎬', mov: '🎬', webm: '🎬',
-    mp3: '🎵', flac: '🎵', wav: '🎵', aac: '🎵',
-    jpg: '🖼', jpeg: '🖼', png: '🖼', gif: '🖼', webp: '🖼',
-    pdf: '📄', doc: '📝', docx: '📝', txt: '📝',
-    zip: '📦', rar: '📦', '7z': '📦', tar: '📦',
-    exe: '⚙️', apk: '📱', dmg: '💿',
-    iso: '💿'
-  };
-  return icons[ext] || '📥';
+  const parts = String(filename).split('.');
+  const ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
+  return ext ? ext.slice(0, 4) : 'FILE';
 }
 
 function getPercent(d) {
@@ -53,12 +47,13 @@ function getPercent(d) {
 
 function getBadge(status) {
   const badges = {
-    downloading: '<span class="dl-status-badge badge-downloading">⚡ Downloading</span>',
-    completed: '<span class="dl-status-badge badge-completed">✅ Done</span>',
-    error: '<span class="dl-status-badge badge-error">❌ Error</span>',
-    probing: '<span class="dl-status-badge badge-probing">🔍 Probing</span>',
-    saving: '<span class="dl-status-badge badge-saving">💾 Saving</span>',
-    cancelled: '<span class="dl-status-badge badge-error">⏹ Cancelled</span>',
+    downloading: '<span class="dl-status-badge badge-downloading">Running</span>',
+    completed: '<span class="dl-status-badge badge-completed">Done</span>',
+    error: '<span class="dl-status-badge badge-error">Failed</span>',
+    probing: '<span class="dl-status-badge badge-probing">Probing</span>',
+    queued: '<span class="dl-status-badge badge-probing">Queued</span>',
+    saving: '<span class="dl-status-badge badge-saving">Writing</span>',
+    cancelled: '<span class="dl-status-badge badge-error">Cancelled</span>',
   };
   return badges[status] || `<span class="dl-status-badge badge-probing">${status}</span>`;
 }
@@ -97,7 +92,7 @@ function renderDownloads(downloads) {
 
   // Sort: downloading first, then completed, then errors
   const sorted = [...downloads].sort((a, b) => {
-    const order = { downloading: 0, probing: 1, saving: 2, completed: 3, error: 4, cancelled: 5 };
+    const order = { downloading: 0, probing: 1, queued: 1, saving: 2, completed: 3, error: 4, cancelled: 5 };
     return (order[a.status] ?? 5) - (order[b.status] ?? 5);
   });
 
@@ -113,7 +108,7 @@ function renderDownloads(downloads) {
     const pct = getPercent(d);
     const isComplete = d.status === 'completed';
     const isError = d.status === 'error' || d.status === 'cancelled';
-    const isRunning = d.status === 'downloading' || d.status === 'saving' || d.status === 'probing';
+    const isRunning = ['downloading', 'saving', 'probing', 'queued'].includes(d.status);
 
     if (!card) {
       card = document.createElement('div');
@@ -147,9 +142,9 @@ function renderDownloads(downloads) {
           <div class="dl-name" title="${esc(d.filename)}">${esc(d.filename)}</div>
           <div class="dl-meta">
             <span class="dl-size">${sizeInfo}</span>
-            ${d.status === 'downloading' ? `<span class="dl-speed">⚡ ${fmtSpeed(d.speed)}</span>` : ''}
+            ${d.status === 'downloading' ? `<span class="dl-speed">${fmtSpeed(d.speed)}</span>` : ''}
             ${d.eta && d.status === 'downloading' ? `<span class="dl-eta">ETA: ${fmtEta(d.eta)}</span>` : ''}
-            ${isError ? `<span style="color:var(--c-error)">❌ ${esc(d.error) || 'Failed'}</span>` : ''}
+            ${isError ? `<span style="color:var(--c-error)">${esc(d.error) || 'failed'}</span>` : ''}
           </div>
         </div>
         ${isRunning ? '<button class="dl-cancel" data-cancel="1" title="Cancel">✕</button>' : ''}
@@ -161,8 +156,8 @@ function renderDownloads(downloads) {
       </div>
       ${chunkBarsHtml}
       <div class="dl-percent">
-        ${d.status === 'downloading' ? `${d.chunks?.length > 1 ? `<span style="color:var(--c-muted);font-size:9px">${d.chunks.length} parallel threads</span> · ` : ''}` : ''}
-        <span>${pct}%</span>
+        <span class="threads">${d.status === 'downloading' && d.chunks?.length > 1 ? `${d.chunks.length} threads` : ''}</span>
+        <span class="pct">${pct}%</span>
       </div>
     `;
   });

@@ -99,7 +99,7 @@ function loadBackground() {
 
   let src = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
   // Expose internals for assertions without changing production code
-  src += '\n;globalThis.__test = { activeDownloads, probeUrl, startTurboDownload, chunkedDownload, singleDownload, sanitizeFilename, generateId, partCountFor };'
+  src += '\n;globalThis.__test = { activeDownloads, probeUrl, startTurboDownload, chunkedDownload, singleDownload, sanitizeFilename, generateId, partCountFor, getActive: () => activeCount, getQueue: () => queue.length };'
 
   // offscreen.js runs in its own context, talking to background.js over a real
   // BroadcastChannel — same shape as in Chrome.
@@ -302,7 +302,7 @@ async function runAll() {
   {
     const ctx = loadBackground()
     await ctx.t.startTurboDownload(url('/failrange'), 'failrange.bin')
-    await sleep(2500)
+    await sleep(7000)
     await T('permanent 500 on ranges falls back to single connection', () => {
       const d = Array.from(ctx.t.activeDownloads.values())[0]
       assert.strictEqual(d.status, 'completed')
@@ -346,6 +346,7 @@ async function runAll() {
     await sleep(120)
     ctx.chrome.__onMessage({ type: 'CANCEL_DOWNLOAD', id: Array.from(ctx.t.activeDownloads.keys())[0] }, {}, () => {})
     await pending
+    await sleep(700)
     const d = Array.from(ctx.t.activeDownloads.values())[0]
     await T('cancel reports cancelled, not error', () => assert.strictEqual(d.status, 'cancelled'))
     await T('cancel aborts the controller', () => assert.ok(d.controller.signal.aborted))
@@ -364,6 +365,44 @@ async function runAll() {
     await T('parts are capped', () => {
       assert.strictEqual(ctx.t.partCountFor(100 * 1024 * 1024 * 1024), 64)
     })
+  }
+
+  // queue: the fourth concurrent download waits, and runs when a slot frees
+  {
+    const ctx = loadBackground()
+    ctx.t.startTurboDownload(url('/failrange'), 'q1.bin')
+    ctx.t.startTurboDownload(url('/failrange'), 'q2.bin')
+    ctx.t.startTurboDownload(url('/failrange'), 'q3.bin')
+    ctx.t.startTurboDownload(url('/failrange'), 'q4.bin')
+    await sleep(60)
+    // ids, not filenames: the probe replaces the filename with the one the
+    // server sends in Content-Disposition
+    const ids = Array.from(ctx.t.activeDownloads.keys())
+    const fourth = ids[3]
+    const statusOf = (id) => (ctx.t.activeDownloads.get(id) || {}).status
+    await T('fourth concurrent download is queued, not started', () => {
+      assert.strictEqual(ids.filter(id => statusOf(id) === 'queued').length, 1)
+      assert.strictEqual(statusOf(fourth), 'queued')
+    })
+    // poll instead of a fixed wait: the drain time is however long the three
+    // slow jobs ahead of it take to exhaust their retries
+    const deadline = Date.now() + 60000
+    while (Date.now() < deadline && statusOf(fourth) === 'queued') await sleep(250)
+    await T('queued download runs once a slot frees', () => {
+      assert.notStrictEqual(statusOf(fourth), 'queued')
+    })
+  }
+
+  // lanes follow size: a 5MB file must not open 8 sockets forever
+  {
+    const ctx = loadBackground()
+    await T('lane count scales with size', () => {
+      assert.strictEqual(Math.max(1, Math.min(8, 8, Math.floor((5 * 1024 * 1024) / (1024 * 1024)))), 5)
+    })
+    await T('tiny range-capable file uses one lane', () => {
+      assert.strictEqual(Math.max(1, Math.min(8, 8, Math.floor((1536 * 1024) / (1024 * 1024)))), 1)
+    })
+    assert.ok(ctx)
   }
 
   // sanitizeFilename

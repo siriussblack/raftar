@@ -5,281 +5,275 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Raftar</title>
   <style>
+    /* ---- tokens: one accent (saffron), gold hairline, no glow ---- */
     :root {
-      --c-muted: #4a5280;
-      --c-error: #ff4466;
+      --bg: #0A0908;
+      --surface: #121110;
+      --surface-2: #17150F;
+      --line: #241F1A;
+      --line-hot: #4A3623;
+      --text: #F0E9DF;
+      --muted: #9A8F80;
+      --accent: #E0862F;
+      --gold: #D9A441;
+      --ok: #79B37A;
+      --err: #D9736A;
+      --c-muted: var(--muted);
+      --c-error: var(--err);
+      --mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
     }
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
     body {
-      width: 420px;
+      width: 400px;
       min-height: 200px;
-      max-height: 600px;
-      background: #0d0f14;
-      color: #e8eaf0;
+      max-height: 580px;
+      background: var(--bg);
+      color: var(--text);
       font-family: 'Segoe UI', system-ui, sans-serif;
       font-size: 13px;
       overflow: hidden;
       display: flex;
       flex-direction: column;
+      -webkit-font-smoothing: antialiased;
     }
 
     /* Header */
     .header {
-      background: linear-gradient(135deg, #1a1f2e 0%, #0f1320 100%);
-      padding: 14px 16px;
+      padding: 14px 16px 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-bottom: 1px solid #1e2540;
+      border-bottom: 1px solid var(--line);
       flex-shrink: 0;
     }
 
-    .logo {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
+    .logo { display: flex; align-items: center; gap: 10px; }
 
     .logo-icon {
-      width: 32px;
-      height: 32px;
-      background: linear-gradient(135deg, #00b4ff, #0077ff);
-      border-radius: 8px;
+      width: 30px;
+      height: 30px;
+      border: 1px solid var(--line-hot);
+      border-radius: 6px;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 16px;
-      box-shadow: 0 0 12px rgba(0, 180, 255, 0.4);
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--gold);
+      letter-spacing: -0.5px;
     }
 
     .logo-text {
-      font-size: 16px;
-      font-weight: 700;
-      background: linear-gradient(90deg, #00b4ff, #ffffff);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      letter-spacing: -0.3px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: 0.2px;
+      line-height: 1.1;
     }
 
     .logo-sub {
-      font-size: 10px;
-      color: var(--c-muted);
-      font-weight: 500;
-      letter-spacing: 0.5px;
+      font-size: 9px;
+      color: var(--muted);
+      letter-spacing: 1.2px;
       text-transform: uppercase;
-      -webkit-text-fill-color: var(--c-muted);
-    }
-
-    .header-actions {
-      display: flex;
-      gap: 8px;
+      margin-top: 3px;
     }
 
     .btn-icon {
-      background: #1a2035;
-      border: 1px solid #252d45;
-      color: #7880a8;
-      padding: 6px 10px;
-      border-radius: 6px;
+      background: transparent;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      padding: 5px 9px;
+      border-radius: 5px;
       cursor: pointer;
-      font-size: 11px;
-      transition: all 0.2s;
+      font-size: 10px;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      transition: color .15s, border-color .15s;
     }
+    .btn-icon:hover { color: var(--gold); border-color: var(--line-hot); }
 
-    .btn-icon:hover {
-      background: #1f2844;
-      color: #00b4ff;
-      border-color: #00b4ff40;
-    }
-
-    /* Add URL Bar */
+    /* Add URL — the one focal point */
     .add-bar {
-      background: #10131c;
-      padding: 12px 16px;
+      padding: 14px 16px;
       display: flex;
       gap: 8px;
-      border-bottom: 1px solid #1a1f2e;
+      border-bottom: 1px solid var(--line);
       flex-shrink: 0;
     }
 
     .url-input {
       flex: 1;
-      background: #1a1f2e;
-      border: 1px solid #252d45;
-      color: #e8eaf0;
-      padding: 8px 12px;
-      border-radius: 6px;
+      min-width: 0;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--text);
+      padding: 9px 11px;
+      border-radius: 5px;
       font-size: 12px;
       outline: none;
-      transition: border-color 0.2s;
+      transition: border-color .15s, background .15s;
     }
-
-    .url-input:focus {
-      border-color: #00b4ff60;
-    }
-
-    .url-input::placeholder { color: #3a4060; }
+    .url-input::placeholder { color: #6E6558; }
+    .url-input:focus { border-color: var(--accent); background: var(--surface-2); }
 
     .btn-download {
-      background: linear-gradient(135deg, #0077ff, #00b4ff);
-      border: none;
-      color: #fff;
-      padding: 8px 16px;
-      border-radius: 6px;
+      background: var(--accent);
+      border: 1px solid var(--accent);
+      color: #17120C;
+      padding: 9px 14px;
+      border-radius: 5px;
       cursor: pointer;
-      font-size: 12px;
-      font-weight: 600;
-      white-space: nowrap;
-      transition: opacity 0.2s;
-    }
-
-    .btn-download:hover { opacity: 0.85; }
-
-    /* Stats Bar */
-    .stats-bar {
-      background: #0d1018;
-      padding: 8px 16px;
-      display: flex;
-      gap: 20px;
-      border-bottom: 1px solid #1a1f2e;
-      flex-shrink: 0;
-    }
-
-    .stat {
-      display: flex;
-      align-items: center;
-      gap: 6px;
       font-size: 11px;
-      color: var(--c-muted);
+      font-weight: 700;
+      letter-spacing: 0.7px;
+      text-transform: uppercase;
+      white-space: nowrap;
+      transition: margin .1s, background .15s;
+    }
+    .btn-download:hover { background: var(--gold); border-color: var(--gold); }
+    .btn-download:active { margin-top: 1px; }
+
+    /* Stats */
+    .stats-bar {
+      padding: 9px 16px;
+      display: flex;
+      gap: 18px;
+      border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
+      font-family: var(--mono);
+      font-size: 10px;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
     }
 
-    .stat-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #2a3050;
-    }
+    .stat { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+    .stat-dot { width: 5px; height: 5px; background: var(--line-hot); }
+    .stat-dot.active { background: var(--ok); }
+    .stat-dot.inactive { background: var(--line-hot); }
+    .stat-dot.speed { background: var(--accent); }
+    .stat-val { color: var(--text); }
 
-    .stat-dot.active { background: #00ff88; box-shadow: 0 0 6px #00ff88; }
-    .stat-dot.inactive { background: #2a3050; box-shadow: none; }
-    .stat-dot.speed { background: #00b4ff; }
-
-    .stat-val { color: #7880a8; font-weight: 600; }
-
-    /* Downloads List */
+    /* List */
     .downloads-list {
       flex: 1;
       overflow-y: auto;
       padding: 10px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 7px;
     }
-
     .downloads-list::-webkit-scrollbar { width: 4px; }
-    .downloads-list::-webkit-scrollbar-track { background: transparent; }
-    .downloads-list::-webkit-scrollbar-thumb { background: #252d45; border-radius: 4px; }
+    .downloads-list::-webkit-scrollbar-thumb { background: var(--line); }
 
-    /* Empty State */
     .empty-state {
       flex: 1;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 12px;
-      color: #2a3050;
-      padding: 40px;
-    }
-
-    .empty-icon { font-size: 40px; opacity: 0.5; }
-    .empty-text { font-size: 13px; color: #3a4060; text-align: center; line-height: 1.6; }
-
-    /* Download Card */
-    .dl-card {
-      background: #131720;
-      border: 1px solid #1e2540;
-      border-radius: 10px;
-      padding: 12px 14px;
-      transition: border-color 0.2s;
-    }
-
-    .dl-card:hover { border-color: #252d45; }
-    .dl-card.status-downloading { border-left: 3px solid #00b4ff; }
-    .dl-card.status-completed { border-left: 3px solid #00ff88; }
-    .dl-card.status-error { border-left: 3px solid #ff4466; }
-    .dl-card.status-saving { border-left: 3px solid #ffaa00; }
-
-    .dl-top {
-      display: flex;
-      align-items: flex-start;
       gap: 10px;
-      margin-bottom: 10px;
+      padding: 44px 30px;
+      text-align: center;
     }
+    .empty-icon {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 3px;
+      color: var(--line-hot);
+      text-transform: uppercase;
+    }
+    .empty-text { font-size: 11.5px; color: var(--muted); line-height: 1.7; }
+    .empty-rule { width: 24px; height: 1px; background: var(--line-hot); }
+
+    /* Card */
+    .dl-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-left: 2px solid var(--line);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .dl-card.status-downloading { border-left-color: var(--accent); }
+    .dl-card.status-completed { border-left-color: var(--ok); }
+    .dl-card.status-error,
+    .dl-card.status-cancelled { border-left-color: var(--err); }
+    .dl-card.status-saving { border-left-color: var(--gold); }
+
+    .dl-top { display: flex; align-items: flex-start; gap: 9px; margin-bottom: 8px; }
 
     .dl-icon {
-      width: 34px;
-      height: 34px;
-      background: #1a1f2e;
-      border-radius: 6px;
+      width: 30px;
+      height: 30px;
+      border: 1px solid var(--line);
+      border-radius: 4px;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 16px;
+      font-family: var(--mono);
+      font-size: 8px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      color: var(--muted);
       flex-shrink: 0;
+      text-transform: uppercase;
     }
 
     .dl-info { flex: 1; min-width: 0; }
 
     .dl-name {
-      font-size: 12px;
-      font-weight: 600;
-      color: #c8cce0;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      margin-bottom: 3px;
+      margin-bottom: 4px;
     }
 
     .dl-meta {
       display: flex;
-      gap: 10px;
-      font-size: 10px;
-      color: var(--c-muted);
+      gap: 9px;
+      font-size: 9.5px;
+      color: var(--muted);
       flex-wrap: wrap;
+      font-family: var(--mono);
+      letter-spacing: 0.2px;
     }
-
     .dl-meta span { white-space: nowrap; }
-
-    .dl-speed { color: #00b4ff; font-weight: 600; }
-    .dl-eta { color: #7880a8; }
-    .dl-size { color: #5a6280; }
+    .dl-speed { color: var(--accent); }
+    .dl-eta { color: var(--muted); }
+    .dl-size { color: #7C7264; }
 
     .dl-status-badge {
-      font-size: 9px;
+      font-family: var(--mono);
+      font-size: 8px;
       font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 10px;
+      padding: 2px 6px;
+      border-radius: 3px;
       text-transform: uppercase;
-      letter-spacing: 0.5px;
+      letter-spacing: 0.8px;
       white-space: nowrap;
+      border: 1px solid var(--line);
+      color: var(--muted);
     }
-
-    .badge-downloading { background: #00b4ff20; color: #00b4ff; border: 1px solid #00b4ff40; }
-    .badge-completed { background: #00ff8820; color: #00ff88; border: 1px solid #00ff8840; }
-    .badge-error { background: #ff446620; color: #ff4466; border: 1px solid #ff446640; }
-    .badge-probing { background: #ffaa0020; color: #ffaa00; border: 1px solid #ffaa0040; }
-    .badge-saving { background: #aa44ff20; color: #aa44ff; border: 1px solid #aa44ff40; }
+    .badge-downloading { border-color: var(--accent); color: var(--accent); }
+    .badge-completed { border-color: var(--ok); color: var(--ok); }
+    .badge-error { border-color: var(--err); color: var(--err); }
+    .badge-probing { border-color: var(--line-hot); color: var(--muted); }
+    .badge-saving { border-color: var(--gold); color: var(--gold); }
 
     .dl-cancel {
       flex: 0 0 auto;
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      border: 1px solid #ff446650;
-      background: #ff446614;
-      color: #ff4466;
+      width: 17px;
+      height: 17px;
+      border-radius: 3px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
       font-size: 9px;
       line-height: 1;
       cursor: pointer;
@@ -288,80 +282,42 @@
       align-items: center;
       justify-content: center;
     }
-    .dl-cancel:hover { background: #ff446630; }
-    .dl-cancel:disabled { opacity: 0.45; cursor: default; }
+    .dl-cancel:hover { border-color: var(--err); color: var(--err); }
+    .dl-cancel:disabled { opacity: 0.4; cursor: default; }
 
-    /* Main Progress Bar */
+    /* Progress */
     .dl-progress-wrap {
-      background: #0d1018;
-      border-radius: 4px;
-      height: 6px;
+      background: #1B1813;
+      border-radius: 2px;
+      height: 3px;
       overflow: hidden;
-      margin-bottom: 8px;
+      margin-bottom: 7px;
     }
-
     .dl-progress-bar {
       height: 100%;
-      border-radius: 4px;
-      background: linear-gradient(90deg, #0055cc, #00b4ff);
-      transition: width 0.4s ease;
-      position: relative;
+      background: var(--accent);
+      transition: width .35s ease;
     }
+    .dl-progress-bar.completed { background: var(--ok); }
+    .dl-progress-bar.error { background: var(--err); }
 
-    .dl-progress-bar.completed {
-      background: linear-gradient(90deg, #007744, #00ff88);
-    }
+    .chunks-wrap { display: flex; gap: 2px; height: 2px; }
+    .chunk-bar { flex: 1; background: #1B1813; overflow: hidden; }
+    .chunk-fill { height: 100%; background: #6B3F1C; transition: width .3s ease; }
+    .chunk-fill.done { background: var(--accent); }
 
-    .dl-progress-bar.error { background: #ff4466; }
-
-    .dl-progress-bar::after {
-      content: '';
-      position: absolute;
-      top: 0; left: 0; right: 0; bottom: 0;
-      background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.15) 50%, transparent 100%);
-      animation: shimmer 1.5s infinite;
-    }
-
-    @keyframes shimmer {
-      0% { transform: translateX(-100%); }
-      100% { transform: translateX(100%); }
-    }
-
-    .dl-progress-bar.completed::after,
-    .dl-progress-bar.error::after { display: none; }
-
-    /* Chunk Bars */
-    .chunks-wrap {
-      display: flex;
-      gap: 2px;
-      height: 3px;
-    }
-
-    .chunk-bar {
-      flex: 1;
-      background: #1a1f2e;
-      border-radius: 2px;
-      overflow: hidden;
-    }
-
-    .chunk-fill {
-      height: 100%;
-      background: #0055cc;
-      border-radius: 2px;
-      transition: width 0.3s ease;
-    }
-
-    .chunk-fill.done { background: #00b4ff; }
-
-    /* Percent */
     .dl-percent {
-      font-size: 11px;
-      color: var(--c-muted);
-      text-align: right;
-      margin-top: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-top: 5px;
+      letter-spacing: 0.3px;
     }
-
-    .dl-percent span { color: #7880a8; font-weight: 600; }
+    .dl-percent .pct { color: var(--text); }
+    .threads { font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.8px; }
   </style>
 </head>
 <body>
@@ -369,47 +325,31 @@
   <!-- Header -->
   <div class="header">
     <div class="logo">
-      <div class="logo-icon">⚡</div>
+      <div class="logo-icon">R</div>
       <div>
         <div class="logo-text">Raftar</div>
-        <div class="logo-sub">Multi-Thread Download Manager</div>
+        <div class="logo-sub">Download Accelerator</div>
       </div>
     </div>
-    <div class="header-actions">
-      <button class="btn-icon" id="btnClear" title="Clear completed">🗑 Clear</button>
-    </div>
+    <button class="btn-icon" id="btnClear" title="Clear finished downloads">Clear</button>
   </div>
 
-  <!-- Add URL -->
   <div class="add-bar">
-    <input class="url-input" id="urlInput" type="url" placeholder="Paste URL to download...">
-    <button class="btn-download" id="btnAdd">⚡ Download</button>
+    <input class="url-input" id="urlInput" type="url" placeholder="Paste a URL to download">
+    <button class="btn-download" id="btnAdd">Fetch</button>
   </div>
 
-  <!-- Stats -->
   <div class="stats-bar">
-    <div class="stat">
-      <div class="stat-dot active" id="dotActive"></div>
-      <span>Active: <span class="stat-val" id="statActive">0</span></span>
-    </div>
-    <div class="stat">
-      <div class="stat-dot speed"></div>
-      <span>Speed: <span class="stat-val" id="statSpeed">-</span></span>
-    </div>
-    <div class="stat">
-      <span>Threads: <span class="stat-val">8×</span></span>
-    </div>
+    <div class="stat"><div class="stat-dot active" id="dotActive"></div>Active <span class="stat-val" id="statActive">0</span></div>
+    <div class="stat"><div class="stat-dot speed"></div>Speed <span class="stat-val" id="statSpeed">—</span></div>
+    <div class="stat"><div class="stat-dot"></div>Threads <span class="stat-val">8x</span></div>
   </div>
 
-  <!-- Downloads -->
   <div class="downloads-list" id="dlList">
     <div class="empty-state" id="emptyState">
-      <div class="empty-icon">⚡</div>
-      <div class="empty-text">
-        Raftar active hai!<br>
-        Koi bhi file download karo<br>
-        auto-intercept hoga.
-      </div>
+      <div class="empty-icon">Standing by</div>
+      <div class="empty-rule"></div>
+      <div class="empty-text">Koi bhi file download karo —<br>Raftar khud pakad lega.<br>Chhoti files Chrome hi rakhega.</div>
     </div>
   </div>
 

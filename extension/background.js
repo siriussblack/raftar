@@ -8,6 +8,9 @@ const MIN_CHUNK_SIZE = 1 * 1024 * 1024; // 1MB minimum per chunk
 // file starts failing silently.
 const PART_MAX_BYTES = 512 * 1024 * 1024;
 const MAX_PARTS = 64;
+// 8 threads x N downloads is a connection storm; more than a few at once is a
+// torrent, not a download. The rest wait their turn.
+const MAX_ACTIVE = 3;
 // The single-connection path is still assembled in memory (it serves servers
 // with no ranges at all, where parts buy nothing), so very large files there
 // stay with native Chrome.
@@ -15,6 +18,8 @@ const SINGLE_PATH_MEMORY_LIMIT = 512 * 1024 * 1024;
 
 // Active downloads store
 const activeDownloads = new Map();
+const queue = [];
+let activeCount = 0;
 
 // ─── INTERCEPT CHROME DOWNLOADS ───────────────────────────────────────────
 // URLs we handed back to native Chrome — don't re-intercept them
@@ -43,14 +48,14 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
 });
 
 // ─── MAIN DOWNLOAD FUNCTION ───────────────────────────────────────────────
-async function startTurboDownload(url, filename, preProbe) {
+function startTurboDownload(url, filename, preProbe) {
   const downloadId = generateId();
 
   const downloadInfo = {
     id: downloadId,
     url,
     filename: sanitizeFilename(filename),
-    status: 'probing',
+    status: 'queued',
     totalSize: 0,
     downloadedBytes: 0,
     speed: 0,
@@ -61,6 +66,31 @@ async function startTurboDownload(url, filename, preProbe) {
   };
 
   activeDownloads.set(downloadId, downloadInfo);
+  broadcastUpdate(downloadId);
+  schedule(downloadId, url, filename, preProbe);
+}
+
+// A slot is taken before any work starts, so the queue depth is the only thing
+// that grows when the user fires ten links at once.
+function schedule(downloadId, url, filename, preProbe) {
+  if (activeCount >= MAX_ACTIVE) {
+    queue.push({ downloadId, url, filename, preProbe });
+    return;
+  }
+  activeCount++;
+  runTurboDownload(downloadId, url, filename, preProbe).finally(() => {
+    activeCount--;
+    const next = queue.shift();
+    if (next) schedule(next.downloadId, next.url, next.filename, next.preProbe);
+  });
+}
+
+async function runTurboDownload(downloadId, url, filename, preProbe) {
+  const downloadInfo = activeDownloads.get(downloadId);
+  if (!downloadInfo) return;
+
+  downloadInfo.filename = sanitizeFilename(filename);
+  downloadInfo.status = 'probing';
   broadcastUpdate(downloadId);
 
   // One controller per download. Nothing is left fetching once this download
@@ -153,7 +183,7 @@ async function startTurboDownload(url, filename, preProbe) {
     chrome.notifications.create({
       type: 'basic',
       iconUrl: 'icons/icon48.png',
-      title: '✅ Raftar — Download complete',
+      title: 'Raftar — Download complete',
       message: `${downloadInfo.filename} downloaded!`
     });
 
@@ -428,7 +458,13 @@ async function chunkedDownload(downloadId, url, probe, signal) {
     };
 
     try {
-      await Promise.all(Array.from({ length: Math.min(CHUNK_COUNT, count) }, lane));
+      // Lanes also follow the size: eight sockets on a 1.5 MB file is more
+      // handshakes than bytes.
+      const laneCount = Math.max(
+        1,
+        Math.min(CHUNK_COUNT, count, Math.floor(totalSize / MIN_CHUNK_SIZE))
+      );
+      await Promise.all(Array.from({ length: laneCount }, lane));
     } catch (err) {
       // The first failure decides; the surviving lanes are stopped here too.
       download.controller.abort();
